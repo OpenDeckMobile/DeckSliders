@@ -138,6 +138,9 @@ struct Settings {
     volume_change: Option<String>,
     #[serde(rename = "volumeStep", default)]
     volume_step: Option<serde_json::Value>,
+    /// The brightness plugin's monitor (hardware id, "GSM5C7D"); none is the primary monitor.
+    #[serde(default)]
+    monitor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -150,7 +153,8 @@ struct App {
 enum Target {
     /// VC NEO's executableFile, lowercased: an exe path, or a package directory (Store apps such as Spotify).
     App(String),
-    Brightness,
+    /// The brightness plugin's settings.monitor, uppercased; empty is the primary monitor.
+    Brightness(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -160,11 +164,15 @@ struct Pair {
     target: Target,
 }
 
+fn monitor(a: &Action) -> String {
+    a.settings.as_ref().and_then(|s| s.monitor.as_deref()).unwrap_or("").trim().to_uppercase()
+}
+
 /// +1 / -1 and what the key changes, for keys that can be one end of a fader.
 fn fader_key(a: &Action) -> Option<(i8, Target)> {
     match a.uuid.as_str() {
-        "com.xenside.brightness.up" => Some((1, Target::Brightness)),
-        "com.xenside.brightness.down" => Some((-1, Target::Brightness)),
+        "com.xenside.brightness.up" => Some((1, Target::Brightness(monitor(a)))),
+        "com.xenside.brightness.down" => Some((-1, Target::Brightness(monitor(a)))),
         "com.xenside.volumecontroller.manual-detection" => {
             let s = a.settings.as_ref()?;
             if s.volume_change.as_deref() != Some("adjust") {
@@ -347,7 +355,7 @@ fn next_frame(b: &[u8]) -> Result<Option<(Frame<'_>, usize)>, ()> {
 
 enum Drag {
     App { vols: Vec<ISimpleAudioVolume>, last: f32 },
-    Brightness,
+    Brightness(String),
 }
 
 struct Conn {
@@ -402,7 +410,7 @@ impl Conn {
                 log(&format!("drag {exe}: {} sessions", vols.len()));
                 Drag::App { vols, last: f32::NAN }
             }
-            Target::Brightness => Drag::Brightness,
+            Target::Brightness(d) => Drag::Brightness(d.clone()),
         };
         self.drags.insert(id, drag);
     }
@@ -419,7 +427,11 @@ impl Conn {
                 *last = v;
                 vols.retain(|s| unsafe { s.SetMasterVolume(v, &CTX) }.is_ok()); // a closed session drops out
             }
-            Some(Drag::Brightness) => self.pipe_send(format!("s {}\n", (value * 1000.0).round() as i32).as_bytes()),
+            Some(Drag::Brightness(d)) => {
+                // "s <n> <monitor>": the primary monitor has no id, and an id has no spaces
+                let line = format!("s {} {d}", (value * 1000.0).round() as i32).trim_end().to_owned() + "\n";
+                self.pipe_send(line.as_bytes())
+            }
             None => {}
         }
     }
@@ -578,7 +590,26 @@ mod tests {
         assert_eq!(p.len(), 3, "{p:?}");
         assert_eq!(p[0], Pair { lo: (0, 1), hi: (0, 0), target: Target::App(r"c:\users\x\discord.exe".into()) });
         assert_eq!(p[1].target, Target::App(r"c:\program files\windowsapps\spotifyab.spotifymusic".into()));
-        assert_eq!(p[2], Pair { lo: (4, 1), hi: (4, 0), target: Target::Brightness });
+        assert_eq!(p[2], Pair { lo: (4, 1), hi: (4, 0), target: Target::Brightness(String::new()) });
+    }
+
+    #[test]
+    fn brightness_pairs_per_monitor() {
+        let b = |dir: &str, monitor: &str| format!(r#"{{"UUID":"com.xenside.brightness.{dir}","Settings":{{"monitor":"{monitor}"}}}}"#);
+        let json = format!(
+            r#"{{"Controllers":[{{"Type":"Keypad","Actions":{{"3,0":{},"3,1":{},"4,0":{},"4,1":{},"0,0":{},"0,1":{},
+                "3,2":{{"UUID":"com.xenside.brightness.power","Settings":{{}}}}}}}}]}}"#,
+            b("up", "vscbb31"),
+            b("down", "VSCBB31"),
+            b("up", ""),
+            b("down", ""),
+            b("up", "A"),
+            b("down", "B"), // another monitor: no pair
+        );
+        let p = pairs(&page(&json));
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert_eq!(p[0], Pair { lo: (3, 1), hi: (3, 0), target: Target::Brightness("VSCBB31".into()) });
+        assert_eq!(p[1], Pair { lo: (4, 1), hi: (4, 0), target: Target::Brightness(String::new()) });
     }
 
     #[test]
