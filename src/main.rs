@@ -4,11 +4,13 @@
 //! Stream Deck's virtual-device protocol (VSD2) carries only key presses, so a phone can't send a fader position
 //! through it. OpenDeck opens a second connection to this helper instead:
 //! - it names the page it shows; the helper reads that page's Stream Deck manifest and answers which key pairs are
-//!   faders: Volume Controller NEO Adjust +/- pairs and com.xenside.brightness Up/Down pairs;
+//!   faders: Volume Controller NEO Adjust +/- pairs, com.xenside.brightness Up/Down pairs and the progress bars and
+//!   volume faders of com.xenside.mediapages;
 //! - while a finger drags along a pair it sends where on the pair the finger is; the helper turns that into the
 //!   value under the finger on the drawn track and sets app volume through Core Audio, or hands brightness to the
 //!   brightness plugin's pipe (the plugin owns DDC: two processes talking DDC at once collide on the I2C bus).
-//!   The value moves in steps of 5 % (see `magnet`).
+//!   The value moves in steps of 5 % (see `magnet`). Progress bars go to the media plugin's pipe as they are: it
+//!   knows where it drew the bar and how long the track is.
 //!
 //! The plugins redraw the keys from the new value (VC NEO through its Audio Router, brightness at once), so the
 //! phone needs no value back. One blocking thread per phone and no timers: idle costs nothing.
@@ -48,7 +50,8 @@ use windows::Win32::System::Threading::{
 };
 
 const PORT: u16 = 28199;
-const PIPE: &str = r"\\.\pipe\com.xenside.brightness";
+const BRIGHTNESS: &str = r"\\.\pipe\com.xenside.brightness";
+const MEDIA: &str = r"\\.\pipe\com.xenside.mediapages";
 // Any context but VolumeProxy's own: Foreground then treats the write as external and forwards it.
 const CTX: GUID = GUID::from_u128(0x5d3c8a41_7b2e_4f19_9c06_d1e2a3b4c5d6);
 const MAX_PROFILE_LEN: usize = 64;
@@ -126,8 +129,9 @@ struct Controller {
 struct Action {
     #[serde(rename = "UUID", default)]
     uuid: String,
+    /// Any plugin's: read as `Settings` only for keys known to be ours, or one odd key would cost the page its faders.
     #[serde(rename = "Settings", default)]
-    settings: Option<Settings>,
+    settings: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -141,6 +145,9 @@ struct Settings {
     /// The brightness plugin's monitor (hardware id, "GSM5C7D"); none is the primary monitor.
     #[serde(default)]
     monitor: Option<String>,
+    /// Which key of its page a media plugin key is.
+    #[serde(default)]
+    part: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -155,6 +162,10 @@ enum Target {
     App(String),
     /// The brightness plugin's settings.monitor, uppercased; empty is the primary monitor.
     Brightness(String),
+    /// The app whose progress bar it is, as the media plugin names it.
+    Media(&'static str),
+    /// A volume fader the media plugin draws, by the name its pipe knows it under.
+    MediaVolume(&'static str),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,8 +175,12 @@ struct Pair {
     target: Target,
 }
 
+fn settings(a: &Action) -> Option<Settings> {
+    Settings::deserialize(&a.settings).ok()
+}
+
 fn monitor(a: &Action) -> String {
-    a.settings.as_ref().and_then(|s| s.monitor.as_deref()).unwrap_or("").trim().to_uppercase()
+    settings(a).and_then(|s| s.monitor).unwrap_or_default().trim().to_uppercase()
 }
 
 /// +1 / -1 and what the key changes, for keys that can be one end of a fader.
@@ -174,7 +189,7 @@ fn fader_key(a: &Action) -> Option<(i8, Target)> {
         "com.xenside.brightness.up" => Some((1, Target::Brightness(monitor(a)))),
         "com.xenside.brightness.down" => Some((-1, Target::Brightness(monitor(a)))),
         "com.xenside.volumecontroller.manual-detection" => {
-            let s = a.settings.as_ref()?;
+            let s = settings(a)?;
             if s.volume_change.as_deref() != Some("adjust") {
                 return None;
             }
@@ -190,7 +205,18 @@ fn fader_key(a: &Action) -> Option<(i8, Target)> {
             }
             Some((if step > 0.0 { 1 } else { -1 }, Target::App(exe.to_lowercase())))
         }
-        _ => None,
+        uuid => match (uuid.strip_prefix("com.xenside.mediapages.")?, settings(a)?.part.as_deref()?) {
+            // The bar spans two keys; the left one is the 0 % end.
+            ("spotify", "shuffle") => Some((-1, Target::Media("spotify"))),
+            ("spotify", "repeat") => Some((1, Target::Media("spotify"))),
+            ("firefox", "title0") => Some((-1, Target::Media("firefox"))),
+            ("firefox", "title1") => Some((1, Target::Media("firefox"))),
+            ("spotify", "vol-down") => Some((-1, Target::MediaVolume("spotify-volume"))),
+            ("spotify", "vol-up") => Some((1, Target::MediaVolume("spotify-volume"))),
+            ("firefox", "pc-down") => Some((-1, Target::MediaVolume("pc-volume"))),
+            ("firefox", "pc-up") => Some((1, Target::MediaVolume("pc-volume"))),
+            _ => None,
+        },
     }
 }
 
@@ -356,6 +382,8 @@ fn next_frame(b: &[u8]) -> Result<Option<(Frame<'_>, usize)>, ()> {
 enum Drag {
     App { vols: Vec<ISimpleAudioVolume>, last: f32 },
     Brightness(String),
+    Media(&'static str),
+    MediaVolume(&'static str),
 }
 
 struct Conn {
@@ -366,7 +394,7 @@ struct Conn {
     // that reconnects and names its page again keeps the ids it has. A drag keeps the target it began with.
     page: Vec<Target>,
     drags: HashMap<u8, Drag>,
-    pipe: Option<File>,
+    pipes: HashMap<&'static str, File>,
 }
 
 impl Conn {
@@ -411,6 +439,8 @@ impl Conn {
                 Drag::App { vols, last: f32::NAN }
             }
             Target::Brightness(d) => Drag::Brightness(d.clone()),
+            Target::Media(app) => Drag::Media(app),
+            Target::MediaVolume(what) => Drag::MediaVolume(what),
         };
         self.drags.insert(id, drag);
     }
@@ -430,23 +460,31 @@ impl Conn {
             Some(Drag::Brightness(d)) => {
                 // "s <n> <monitor>": the primary monitor has no id, and an id has no spaces
                 let line = format!("s {} {d}", (value * 1000.0).round() as i32).trim_end().to_owned() + "\n";
-                self.pipe_send(line.as_bytes())
+                self.pipe_send(BRIGHTNESS, line.as_bytes())
+            }
+            Some(Drag::MediaVolume(what)) => {
+                let line = format!("s {} {what}\n", (value * 1000.0).round() as i32);
+                self.pipe_send(MEDIA, line.as_bytes())
+            }
+            Some(Drag::Media(app)) => {
+                let line = format!("s {} {app}\n", position.min(1000));
+                self.pipe_send(MEDIA, line.as_bytes())
             }
             None => {}
         }
     }
 
-    /// Writes to the brightness plugin; reopens once if the plugin restarted, gives up if it isn't running.
-    fn pipe_send(&mut self, line: &[u8]) {
+    /// Writes to a plugin; reopens once if the plugin restarted, gives up if it isn't running.
+    fn pipe_send(&mut self, name: &'static str, line: &[u8]) {
         for _ in 0..2 {
-            if self.pipe.is_none() {
-                self.pipe = OpenOptions::new().write(true).open(PIPE).ok();
-            }
-            let Some(p) = self.pipe.as_mut() else { return };
+            let mut p = match self.pipes.remove(name).map_or_else(|| OpenOptions::new().write(true).open(name), Ok) {
+                Ok(p) => p,
+                Err(_) => return,
+            };
             if p.write_all(line).is_ok() {
+                self.pipes.insert(name, p);
                 return;
             }
-            self.pipe = None;
         }
     }
 }
@@ -454,7 +492,7 @@ impl Conn {
 fn serve(mut s: TcpStream, peer: SocketAddr) {
     log(&format!("{peer} connected"));
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let mut conn = Conn { root: profiles_root(), cache: HashMap::new(), page: Vec::new(), drags: HashMap::new(), pipe: None };
+    let mut conn = Conn { root: profiles_root(), cache: HashMap::new(), page: Vec::new(), drags: HashMap::new(), pipes: HashMap::new() };
     let mut buf = [0u8; 4096];
     let mut len = 0;
     // Moves that arrived together: only the newest per slider is applied (a Wi-Fi stall delivers a burst).
@@ -594,6 +632,17 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_key_does_not_cost_the_page_its_faders() {
+        // BarRaider's process killer keeps its `application` as text.
+        let json = format!(
+            r#"{{"Controllers":[{{"Type":"Keypad","Actions":{{"0,2":{{"UUID":"com.barraider.advancedlauncher.processkiller","Settings":{{"application":"C:\\firefox.exe"}}}},"5,0":{},"5,1":{}}}}}]}}"#,
+            vc("firefox.exe", "5"),
+            vc("firefox.exe", "-5"),
+        );
+        assert_eq!(pairs(&page(&json)).len(), 1);
+    }
+
+    #[test]
     fn brightness_pairs_per_monitor() {
         let b = |dir: &str, monitor: &str| format!(r#"{{"UUID":"com.xenside.brightness.{dir}","Settings":{{"monitor":"{monitor}"}}}}"#);
         let json = format!(
@@ -610,6 +659,39 @@ mod tests {
         assert_eq!(p.len(), 2, "{p:?}");
         assert_eq!(p[0], Pair { lo: (3, 1), hi: (3, 0), target: Target::Brightness("VSCBB31".into()) });
         assert_eq!(p[1], Pair { lo: (4, 1), hi: (4, 0), target: Target::Brightness(String::new()) });
+    }
+
+    #[test]
+    fn progress_bars_run_left_to_right() {
+        let k = |app: &str, part: &str| format!(r#"{{"UUID":"com.xenside.mediapages.{app}","Settings":{{"part":"{part}"}}}}"#);
+        let json = format!(
+            r#"{{"Controllers":[{{"Type":"Keypad","Actions":{{"3,1":{},"4,1":{},"3,0":{},"4,0":{},"0,0":{},"1,0":{},"2,2":{}}}}}]}}"#,
+            k("spotify", "shuffle"),
+            k("spotify", "repeat"),
+            k("spotify", "title0"), // no bar on these
+            k("spotify", "title1"),
+            k("firefox", "title0"),
+            k("firefox", "title1"),
+            k("twitch", "cell0"),
+        );
+        let p = pairs(&page(&json));
+        assert_eq!(p, [
+            Pair { lo: (0, 0), hi: (1, 0), target: Target::Media("firefox") },
+            Pair { lo: (3, 1), hi: (4, 1), target: Target::Media("spotify") },
+        ]);
+    }
+
+    #[test]
+    fn the_media_plugins_own_volume_faders() {
+        let k = |app: &str, part: &str| format!(r#"{{"UUID":"com.xenside.mediapages.{app}","Settings":{{"part":"{part}"}}}}"#);
+        let json = format!(
+            r#"{{"Controllers":[{{"Type":"Keypad","Actions":{{"5,0":{},"5,1":{},"5,2":{},"4,0":{},"4,1":{},"4,2":{}}}}}]}}"#,
+            k("spotify", "vol-up"), k("spotify", "vol-down"), k("spotify", "vol-mute"), k("firefox", "pc-up"), k("firefox", "pc-down"), k("firefox", "pc-mute"),
+        );
+        assert_eq!(pairs(&page(&json)), [
+            Pair { lo: (4, 1), hi: (4, 0), target: Target::MediaVolume("pc-volume") },
+            Pair { lo: (5, 1), hi: (5, 0), target: Target::MediaVolume("spotify-volume") },
+        ]);
     }
 
     #[test]
@@ -661,7 +743,7 @@ mod tests {
         let keys = |a: &str, b: &str| format!(r#"{{"Controllers":[{{"Type":"Keypad","Actions":{{"0,0":{},"0,1":{}}}}}]}}"#, vc(a, "5"), vc(a, "-5")).replace("0,0\":", &format!("{b},0\":")).replace("0,1\":", &format!("{b},1\":"));
         std::fs::write(p1.join("manifest.json"), keys("one.exe", "0")).unwrap();
         std::fs::write(p2.join("manifest.json"), keys("two.exe", "3")).unwrap();
-        let mut c = Conn { root: root.clone(), cache: HashMap::new(), page: Vec::new(), drags: HashMap::new(), pipe: None };
+        let mut c = Conn { root: root.clone(), cache: HashMap::new(), page: Vec::new(), drags: HashMap::new(), pipes: HashMap::new() };
         // By profile and index, and by the page's own id (what Stream Deck actually sends): same answer.
         assert_eq!(c.reply_page(1, 1, "AAAA-1"), vec![b'S', 1, 1, 3, 1, 3, 0, 0]);
         assert_eq!(c.reply_page(2, 0, "cccc-2"), vec![b'S', 2, 1, 3, 1, 3, 0, 0]);
